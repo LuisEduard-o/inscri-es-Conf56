@@ -7,6 +7,8 @@ import os
 import base64
 import hmac
 import html
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 DB_NAME = "database.db"
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
@@ -70,6 +72,11 @@ VALOR_GERAL = 60.00
 VALOR_STAFF = 45.00
 VALOR_KIDS = 15.00
 
+# PAGAMENTO
+# Pagamento agendado pode ser feito até esta data (um dia antes do evento)
+DATA_LIMITE_AGENDAMENTO = date(2027, 2, 5)
+FUSO_LOCAL = ZoneInfo("America/Sao_Paulo")
+
 
 def calcular_crc16(payload: str) -> str:
     crc = 0xFFFF
@@ -122,6 +129,32 @@ def gerar_payload_pix(chave: str, nome: str, cidade: str, valor: float, txid: st
     return payload + crc
 
 
+def coluna_existe(cursor, tabela, coluna):
+    if USA_POSTGRES:
+        cursor.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+            (tabela, coluna),
+        )
+        return cursor.fetchone() is not None
+    cursor.execute(f"PRAGMA table_info({tabela})")
+    return any(linha[1] == coluna for linha in cursor.fetchall())
+
+
+def migrar_banco():
+    """Adiciona as colunas de pagamento em bancos antigos e preenche a data das inscrições antigas
+    com o dia em que foram feitas."""
+    conn = conectar()
+    cursor = conn.cursor()
+    for coluna in ("modo_pagamento", "data_pagamento"):
+        if not coluna_existe(cursor, "inscricoes", coluna):
+            cursor.execute(f"ALTER TABLE inscricoes ADD COLUMN {coluna} TEXT")
+    cursor.execute("SELECT id, data_registro FROM inscricoes WHERE data_pagamento IS NULL")
+    for r_id, data_reg in cursor.fetchall():
+        cursor.execute("UPDATE inscricoes SET data_pagamento = ? WHERE id = ?", (str(data_reg)[:10], r_id))
+    conn.commit()
+    conn.close()
+
+
 def init_db():
     conn = conectar()
     cursor = conn.cursor()
@@ -143,6 +176,7 @@ def init_db():
     """)
     conn.commit()
     conn.close()
+    migrar_banco()
 
 
 # HTML DO FORMULÁRIO GERAL (10+ anos)
@@ -242,6 +276,20 @@ HTML_FORM = """<!DOCTYPE html>
                     <label for="igreja">Qual Igreja é?</label>
                     <input type="text" id="igreja" name="igreja" placeholder="Nome da sua igreja" required>
                     <div class="error-msg">Informe o nome da sua igreja.</div>
+                </div>
+                <div class="form-group" id="group-pagamento">
+                    <label for="modo_pagamento">Forma de pagamento</label>
+                    <select id="modo_pagamento" name="modo_pagamento" required onchange="document.getElementById('group-data').style.display = this.value === 'Agendado' ? '' : 'none'; document.getElementById('data_pagamento').required = this.value === 'Agendado';">
+                        <option value="" disabled selected>Selecione...</option>
+                        <option value="Na hora">Pagar agora</option>
+                        <option value="Agendado">Agendar pagamento (até 05/02/2027)</option>
+                    </select>
+                    <div class="error-msg">Escolha como deseja pagar.</div>
+                </div>
+                <div class="form-group" id="group-data" style="display: none;">
+                    <label for="data_pagamento">Data do pagamento</label>
+                    <input type="date" id="data_pagamento" name="data_pagamento" max="2027-02-05" onfocus="this.min = new Date().toLocaleDateString('sv-SE')">
+                    <div class="error-msg">Escolha uma data entre hoje e 05/02/2027.</div>
                 </div>
                 <button type="submit" id="btn-pagar">Ir para o Pagamento</button>
             </form>
@@ -377,6 +425,20 @@ HTML_FORM_KIDS = """<!DOCTYPE html>
                     <input type="tel" id="resp_tel" name="resp_tel" placeholder="Somente números com DDD" inputmode="numeric" oninput="this.value = this.value.replace(/\\D/g, '')" required>
                     <div class="error-msg">Insira um telefone válido com DDD.</div>
                 </div>
+                <div class="form-group" id="group-pagamento">
+                    <label for="modo_pagamento">Forma de pagamento</label>
+                    <select id="modo_pagamento" name="modo_pagamento" required onchange="document.getElementById('group-data').style.display = this.value === 'Agendado' ? '' : 'none'; document.getElementById('data_pagamento').required = this.value === 'Agendado';">
+                        <option value="" disabled selected>Selecione...</option>
+                        <option value="Na hora">Pagar agora</option>
+                        <option value="Agendado">Agendar pagamento (até 05/02/2027)</option>
+                    </select>
+                    <div class="error-msg">Escolha como deseja pagar.</div>
+                </div>
+                <div class="form-group" id="group-data" style="display: none;">
+                    <label for="data_pagamento">Data do pagamento</label>
+                    <input type="date" id="data_pagamento" name="data_pagamento" max="2027-02-05" onfocus="this.min = new Date().toLocaleDateString('sv-SE')">
+                    <div class="error-msg">Escolha uma data entre hoje e 05/02/2027.</div>
+                </div>
                 <button type="submit">Ir para o Pagamento (R$ 15,00)</button>
             </form>
             <div class="switch-link">
@@ -466,9 +528,7 @@ HTML_PAGAMENTO = """<!DOCTYPE html>
 
         <div class="instruction">
             <strong>Instruções de Pagamento:</strong><br>
-            1. Copie o código PIX abaixo.<br>
-            2. Pague o valor exato de <b>R$ {{VALOR_STR}}</b> no app do seu banco.<br>
-            3. Após o pagamento, clique no botão abaixo para concluir sua inscrição.
+            {{INSTRUCOES}}
         </div>
 
         <p style="font-size: 0.85rem; font-weight: 600; margin-bottom: 4px; text-align: left;">PIX Copia e Cola:</p>
@@ -485,8 +545,10 @@ HTML_PAGAMENTO = """<!DOCTYPE html>
             <input type="hidden" name="igreja" value="{{IGREJA}}">
             <input type="hidden" name="resp_nome" value="{{RESP_NOME}}">
             <input type="hidden" name="resp_tel" value="{{RESP_TEL}}">
+            <input type="hidden" name="modo_pagamento" value="{{MODO}}">
+            <input type="hidden" name="data_pagamento" value="{{DATA_PAG}}">
 
-            <button type="submit">Já Paguei / Concluir Inscrição</button>
+            <button type="submit">{{BOTAO}}</button>
         </form>
 
         <form action="{{VOLTAR_URL}}" method="GET">
@@ -535,6 +597,31 @@ HTML_SUCESSO = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+def resolver_pagamento(modo: str, data_str: str):
+    """Valida a forma de pagamento escolhida. Retorna (data_final, erro)."""
+    hoje = datetime.now(FUSO_LOCAL).date()
+    if modo == "Na hora":
+        return hoje.isoformat(), None
+    if modo == "Agendado":
+        try:
+            data = date.fromisoformat(data_str)
+        except ValueError:
+            return None, "Escolha uma data válida para o pagamento."
+        if data < hoje:
+            return None, "A data do pagamento não pode estar no passado."
+        if data > DATA_LIMITE_AGENDAMENTO:
+            return None, "O pagamento pode ser agendado até 05/02/2027."
+        return data.isoformat(), None
+    return None, "Escolha como deseja pagar: pagar agora ou agendar o pagamento."
+
+
+def formatar_data_br(iso: str) -> str:
+    try:
+        return date.fromisoformat(iso).strftime("%d/%m/%Y")
+    except (ValueError, TypeError):
+        return iso
 
 
 def esc(valor) -> str:
@@ -619,7 +706,7 @@ class SimpleServer(BaseHTTPRequestHandler):
                 conn = conectar()
                 cursor = conn.cursor()
                 cursor.execute("""
-                    SELECT id, categoria, tipo, nome, idade, telefone, igreja, responsavel_nome, responsavel_tel, status, data_registro
+                    SELECT id, categoria, tipo, nome, idade, telefone, igreja, responsavel_nome, responsavel_tel, status, data_registro, modo_pagamento, data_pagamento
                     FROM inscricoes ORDER BY id DESC
                 """)
                 rows = cursor.fetchall()
@@ -667,16 +754,16 @@ class SimpleServer(BaseHTTPRequestHandler):
                 <table id="tabelaInscricoes">
                     <thead>
                         <tr>
-                            <th>ID</th><th>Categoria</th><th>Tipo</th><th>Nome</th><th>Idade</th><th>Contato / Resp.</th><th>Igreja</th><th>Status</th><th>Data</th><th>Ações</th>
+                            <th>ID</th><th>Categoria</th><th>Tipo</th><th>Nome</th><th>Idade</th><th>Contato / Resp.</th><th>Igreja</th><th>Status</th><th>Data</th><th>Pagamento</th><th>Data do pagamento</th><th>Ações</th>
                         </tr>
                     </thead>
                     <tbody>"""
 
             if not rows:
-                html_tabela += "<tr id='vazioRow'><td colspan='10' style='text-align: center; color: #64748b;'>Nenhuma inscrição cadastrada ainda.</td></tr>"
+                html_tabela += "<tr id='vazioRow'><td colspan='12' style='text-align: center; color: #64748b;'>Nenhuma inscrição cadastrada ainda.</td></tr>"
             else:
                 for row in rows:
-                    r_id, categoria, tipo, nome, idade, telefone, igreja, resp_nome, resp_tel, status, data_reg = row
+                    r_id, categoria, tipo, nome, idade, telefone, igreja, resp_nome, resp_tel, status, data_reg, modo, data_pag = row
 
                     status_class = "status-pendente"
                     if status == "Concluído": status_class = "status-concluido"
@@ -690,6 +777,8 @@ class SimpleServer(BaseHTTPRequestHandler):
                     idade_h = esc(idade)
                     igreja_h = esc(igreja)
                     data_h = esc(data_reg)
+                    modo_txt = esc(modo or "Registro antigo")
+                    data_pag_val = esc(data_pag or "")
 
                     if categoria == 'Kids':
                         contato_info = f"<b>Resp:</b> {esc(resp_nome)}<br><b>Tel:</b> {esc(resp_tel)}"
@@ -713,6 +802,8 @@ class SimpleServer(BaseHTTPRequestHandler):
                             </select>
                         </td>
                         <td>{data_h}</td>
+                        <td>{modo_txt}</td>
+                        <td><input type="date" value="{data_pag_val}" onchange="atualizarData({int(r_id)}, this)"></td>
                         <td>
                             <button class="btn-excluir" onclick="excluirInscricao({int(r_id)})">Excluir</button>
                         </td>
@@ -756,6 +847,17 @@ class SimpleServer(BaseHTTPRequestHandler):
                         });
                     }
 
+                    function atualizarData(id, input) {
+                        if (!input.value) { alert('Escolha uma data.'); return; }
+                        fetch('/admin/data', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                            body: 'id=' + id + '&data_pagamento=' + encodeURIComponent(input.value)
+                        }).then(res => {
+                            if (!res.ok) alert('Erro ao atualizar a data');
+                        });
+                    }
+
                     function excluirInscricao(id) {
                         if (confirm('Tem certeza que deseja excluir esta inscrição?')) {
                             fetch('/admin/excluir', {
@@ -788,7 +890,7 @@ class SimpleServer(BaseHTTPRequestHandler):
             conn = conectar()
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT id, categoria, tipo, nome, idade, telefone, igreja, responsavel_nome, responsavel_tel, status, data_registro
+                SELECT id, categoria, tipo, nome, idade, telefone, igreja, responsavel_nome, responsavel_tel, status, data_registro, modo_pagamento, data_pagamento
                 FROM inscricoes ORDER BY id DESC
             """)
             rows = cursor.fetchall()
@@ -796,7 +898,7 @@ class SimpleServer(BaseHTTPRequestHandler):
 
             output = io.StringIO()
             writer = csv.writer(output, delimiter=';')
-            writer.writerow(["ID", "Categoria", "Tipo", "Nome", "Idade", "Telefone", "Igreja", "Responsável Nome", "Responsável Tel", "Status", "Data de Registro"])
+            writer.writerow(["ID", "Categoria", "Tipo", "Nome", "Idade", "Telefone", "Igreja", "Responsável Nome", "Responsável Tel", "Status", "Data de Registro", "Forma de Pagamento", "Data do Pagamento"])
             for row in rows:
                 writer.writerow(row)
 
@@ -826,6 +928,19 @@ class SimpleServer(BaseHTTPRequestHandler):
             nome = params.get('nome', [''])[0].strip()
             idade = params.get('idade', [''])[0].strip()
             igreja = params.get('igreja', [''])[0].strip()
+
+            modo_pag = params.get('modo_pagamento', [''])[0].strip()
+            data_pag_in = params.get('data_pagamento', [''])[0].strip()
+            data_final, erro_pag = resolver_pagamento(modo_pag, data_pag_in)
+            if erro_pag:
+                self.send_response(200)
+                self.send_header("Content-type", "text/html; charset=utf-8")
+                self.end_headers()
+                alert = f'<div class="alert alert-error">{esc(erro_pag)}</div>'
+                target_form = HTML_FORM_KIDS if categoria == 'Kids' else HTML_FORM
+                page = target_form.replace("{{ALERT}}", alert)
+                self.wfile.write(page.encode("utf-8"))
+                return
 
             if categoria == 'Kids':
                 valor = VALOR_KIDS
@@ -867,6 +982,21 @@ class SimpleServer(BaseHTTPRequestHandler):
                 self.wfile.write(page.encode("utf-8"))
                 return
 
+            if modo_pag == "Agendado":
+                instrucoes = (
+                    f"1. Sua inscrição ficará registrada, com pagamento agendado para <b>{formatar_data_br(data_final)}</b>.<br>"
+                    f"2. Pague até essa data usando o código abaixo, no valor exato de <b>R$ {valor_str}</b>.<br>"
+                    "3. Clique no botão abaixo para concluir sua inscrição."
+                )
+                botao = "Concluir Inscrição (pagamento agendado)"
+            else:
+                instrucoes = (
+                    "1. Copie o código PIX abaixo.<br>"
+                    f"2. Pague o valor exato de <b>R$ {valor_str}</b> no app do seu banco.<br>"
+                    "3. Após o pagamento, clique no botão abaixo para concluir sua inscrição."
+                )
+                botao = "Já Paguei / Concluir Inscrição"
+
             pix_payload = gerar_payload_pix(
                 chave=PIX_CHAVE,
                 nome=PIX_RECEBEDOR,
@@ -889,7 +1019,11 @@ class SimpleServer(BaseHTTPRequestHandler):
                                  .replace("{{RESP_TEL}}", esc(resp_tel))\
                                  .replace("{{VALOR_STR}}", valor_str)\
                                  .replace("{{PIX_PAYLOAD}}", pix_payload)\
-                                 .replace("{{VOLTAR_URL}}", voltar_url)
+                                 .replace("{{VOLTAR_URL}}", voltar_url)\
+                                 .replace("{{INSTRUCOES}}", instrucoes)\
+                                 .replace("{{BOTAO}}", botao)\
+                                 .replace("{{MODO}}", esc(modo_pag))\
+                                 .replace("{{DATA_PAG}}", esc(data_final))
             self.wfile.write(page.encode("utf-8"))
 
         elif self.path == '/finalizar':
@@ -902,16 +1036,26 @@ class SimpleServer(BaseHTTPRequestHandler):
             resp_nome = params.get('resp_nome', [''])[0].strip()
             resp_tel = params.get('resp_tel', [''])[0].strip()
 
+            modo_pag = params.get('modo_pagamento', [''])[0].strip()
+            data_pag_in = params.get('data_pagamento', [''])[0].strip()
+            data_final, erro_pag = resolver_pagamento(modo_pag, data_pag_in)
+            if erro_pag:
+                self.send_response(400)
+                self.send_header("Content-type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(f"<h2 style='font-family:sans-serif;text-align:center;margin-top:40px'>{esc(erro_pag)}</h2>".encode("utf-8"))
+                return
+
             salvou = False
             try:
                 conn = conectar()
                 cursor = conn.cursor()
                 cursor.execute(
                     """
-                    INSERT INTO inscricoes (categoria, tipo, nome, idade, telefone, igreja, responsavel_nome, responsavel_tel, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO inscricoes (categoria, tipo, nome, idade, telefone, igreja, responsavel_nome, responsavel_tel, status, modo_pagamento, data_pagamento)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (categoria, tipo, nome, int(idade_str), telefone, igreja, resp_nome, resp_tel, 'Pendente')
+                    (categoria, tipo, nome, int(idade_str), telefone, igreja, resp_nome, resp_tel, 'Pendente', modo_pag, data_final)
                 )
                 conn.commit()
                 conn.close()
@@ -958,6 +1102,28 @@ class SimpleServer(BaseHTTPRequestHandler):
                 conn = conectar()
                 cursor = conn.cursor()
                 cursor.execute("DELETE FROM inscricoes WHERE id = ?", (r_id,))
+                conn.commit()
+                conn.close()
+                self.send_response(200)
+            except Exception:
+                self.send_response(500)
+            self.end_headers()
+
+        elif self.path == '/admin/data':
+            r_id = params.get('id', [''])[0].strip()
+            nova_data = params.get('data_pagamento', [''])[0].strip()
+
+            try:
+                data_ok = date.fromisoformat(nova_data).isoformat()
+            except ValueError:
+                self.send_response(400)
+                self.end_headers()
+                return
+
+            try:
+                conn = conectar()
+                cursor = conn.cursor()
+                cursor.execute("UPDATE inscricoes SET data_pagamento = ? WHERE id = ?", (data_ok, r_id))
                 conn.commit()
                 conn.close()
                 self.send_response(200)
