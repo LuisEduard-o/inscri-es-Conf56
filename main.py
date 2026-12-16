@@ -66,7 +66,7 @@ PIX_RECEBEDOR = os.environ.get("PIX_RECEBEDOR", "Igreja Evento")
 PIX_CIDADE = os.environ.get("PIX_CIDADE", "CURITIBA")
 
 # VALORES DAS INSCRIÇÕES
-VALOR_GERAL = 50.00
+VALOR_GERAL = 60.00
 VALOR_STAFF = 45.00
 VALOR_KIDS = 15.00
 
@@ -209,7 +209,7 @@ HTML_FORM = """<!DOCTYPE html>
         </div>
         <div class="Info">
             <h2>CONF56</h2>
-            <p class="subtitle">Taxa de Inscrição: <b>R$ 50,00</b> (A partir de 10 anos)</p>
+            <p class="subtitle">Taxa de Inscrição: <b>R$ 60,00</b> (A partir de 10 anos)</p>
             <p>1° LOTE</p>
             {{ALERT}}
             <form action="/pagamento" method="POST" onsubmit="return validarFormulario(event)">
