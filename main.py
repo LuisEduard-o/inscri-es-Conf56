@@ -67,6 +67,7 @@ PIX_CHAVE = os.environ.get("PIX_CHAVE", "").strip()
 PIX_RECEBEDOR = os.environ.get("PIX_RECEBEDOR", "Igreja Evento")
 PIX_CIDADE = os.environ.get("PIX_CIDADE", "CURITIBA")
 
+
 # VALORES DAS INSCRIÇÕES
 VALOR_GERAL = 60.00
 VALOR_STAFF = 45.00
@@ -624,6 +625,39 @@ def formatar_data_br(iso: str) -> str:
         return iso
 
 
+def calcular_valor(categoria: str, tipo: str) -> float:
+    if categoria == "Kids":
+        return VALOR_KIDS
+    if tipo.lower().startswith("staff"):
+        return VALOR_STAFF
+    return VALOR_GERAL
+
+
+def link_lembrete_wa(categoria: str, tipo: str, nome: str, resp_nome: str, telefone: str) -> str:
+    """Monta o link wa.me com o lembrete de pagamento já escrito, incluindo o código PIX."""
+    valor = calcular_valor(categoria, tipo)
+    valor_str = f"{valor:.2f}".replace('.', ',')
+    if categoria == 'Kids':
+        destinatario = resp_nome or nome
+        texto = f"Olá, {destinatario}! Hoje é o dia combinado para o pagamento da inscrição de {nome} na CONF56. Valor: R$ {valor_str}."
+    else:
+        texto = f"Olá, {nome}! Hoje é o dia combinado para o pagamento da sua inscrição na CONF56. Valor: R$ {valor_str}."
+    if PIX_CHAVE:
+        pix = gerar_payload_pix(
+            chave=PIX_CHAVE,
+            nome=PIX_RECEBEDOR,
+            cidade=PIX_CIDADE,
+            valor=valor,
+            txid=f"EVT{telefone[-4:] if len(telefone) >= 4 else '0000'}",
+        )
+        texto += f"\n\nPara pagar, copie o código PIX abaixo e cole no app do seu banco:\n{pix}"
+    texto += "\n\nSe já pagou, desconsidere esta mensagem."
+    digitos = "".join(filter(str.isdigit, telefone or ""))
+    if len(digitos) in (10, 11):
+        digitos = "55" + digitos
+    return f"https://wa.me/{digitos}?text={urllib.parse.quote(texto)}"
+
+
 def esc(valor) -> str:
     """Escapa texto digitado pelo usuário antes de colocar em HTML."""
     return html.escape(str(valor if valor is not None else ""), quote=True)
@@ -739,6 +773,11 @@ class SimpleServer(BaseHTTPRequestHandler):
                     .tag-kids { background: #fef3c7; color: #b45309; padding: 4px 8px; border-radius: 4px; font-weight: bold; }
                     .btn-excluir { background: #dc2626; color: #fff; border: none; padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 0.85rem; font-weight: bold; }
                     .btn-excluir:hover { background: #b91c1c; }
+                    .lembretes { background: #fff; border-radius: 8px; padding: 16px; margin-bottom: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); border-left: 4px solid #25d366; }
+                    .lembretes h3 { margin-bottom: 6px; font-size: 1.05rem; }
+                    .lembretes .hint { color: #64748b; font-size: 0.85rem; margin-bottom: 10px; }
+                    .lembretes table { box-shadow: none; }
+                    .btn-wa { background: #25d366; color: #fff; }
                 </style>
             </head>
             <body>
@@ -747,6 +786,7 @@ class SimpleServer(BaseHTTPRequestHandler):
                     <a href="/admin/exportar" class="btn btn-success">📥 Exportar para CSV / Excel</a>
                 </div>
 
+                {{LEMBRETES}}
                 <div class="actions-bar">
                     <input type="text" id="searchInput" placeholder="Pesquisar por nome, igreja, responsável..." onkeyup="filtrarTabela()">
                 </div>
@@ -758,6 +798,45 @@ class SimpleServer(BaseHTTPRequestHandler):
                         </tr>
                     </thead>
                     <tbody>"""
+
+            # Pagamentos agendados para hoje: lista com link de lembrete pelo wa.me
+            hoje_iso = datetime.now(FUSO_LOCAL).date().isoformat()
+            hoje_br = formatar_data_br(hoje_iso)
+            agendados_hoje = [
+                r for r in rows
+                if r[11] == 'Agendado' and r[12] == hoje_iso and r[9] == 'Pendente'
+            ]
+            if agendados_hoje:
+                linhas_lembrete = ""
+                for r in agendados_hoje:
+                    categoria_r, tipo_r, nome_r = r[1], r[2], r[3]
+                    contato_r = r[8] if categoria_r == 'Kids' else r[5]
+                    resp_r = r[7]
+                    valor_str_r = f"{calcular_valor(categoria_r, tipo_r):.2f}".replace('.', ',')
+                    link_r = link_lembrete_wa(categoria_r, tipo_r, nome_r, resp_r, contato_r)
+                    linhas_lembrete += f"""
+                        <tr>
+                            <td><b>{esc(nome_r)}</b></td>
+                            <td>{'Kids' if categoria_r == 'Kids' else 'Geral'}</td>
+                            <td>R$ {esc(valor_str_r)}</td>
+                            <td>{esc(contato_r)}</td>
+                            <td><a class="btn btn-wa" href="{esc(link_r)}" target="_blank" rel="noopener">Enviar lembrete</a></td>
+                        </tr>"""
+                lembretes_html = f"""
+                <section class="lembretes">
+                    <h3>Pagamentos agendados para hoje ({esc(hoje_br)}): {len(agendados_hoje)}</h3>
+                    <p class="hint">Clique em "Enviar lembrete": o WhatsApp abre com a mensagem pronta, incluindo o código PIX. Confira e aperte enviar.</p>
+                    <table>
+                        <thead><tr><th>Nome</th><th>Categoria</th><th>Valor</th><th>Contato</th><th>Ação</th></tr></thead>
+                        <tbody>{linhas_lembrete}</tbody>
+                    </table>
+                </section>"""
+            else:
+                lembretes_html = f"""
+                <section class="lembretes">
+                    <h3>Pagamentos agendados para hoje ({esc(hoje_br)}): nenhum</h3>
+                </section>"""
+            html_tabela = html_tabela.replace("{{LEMBRETES}}", lembretes_html)
 
             if not rows:
                 html_tabela += "<tr id='vazioRow'><td colspan='12' style='text-align: center; color: #64748b;'>Nenhuma inscrição cadastrada ainda.</td></tr>"
@@ -1130,6 +1209,7 @@ class SimpleServer(BaseHTTPRequestHandler):
             except Exception:
                 self.send_response(500)
             self.end_headers()
+
 
 
 if __name__ == '__main__':
