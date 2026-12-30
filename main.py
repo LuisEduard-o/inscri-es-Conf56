@@ -1,13 +1,17 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.parse
+import urllib.request
 import sqlite3
 import csv
 import io
 import os
+import json
+import uuid
 import base64
 import hmac
 import html
-from datetime import date, datetime
+import threading
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 DB_NAME = "database.db"
@@ -52,82 +56,32 @@ def conectar():
         return _ConnPG(psycopg2.connect(DATABASE_URL))
     return sqlite3.connect(DB_NAME)
 
-# LOGIN DO PAINEL /admin
-# Defina ADMIN_PASS como variável de ambiente na hospedagem (e, se quiser, ADMIN_USER).
-# Se ADMIN_PASS não estiver definida, o painel fica bloqueado para todos.
+
+# CONFIGURAÇÕES (defina como variáveis de ambiente no Render)
+# ADMIN_USER / ADMIN_PASS: login do painel /admin e senha da opção ADM na página de pagamento
+# MP_ACCESS_TOKEN: Access Token de produção do Mercado Pago
+# MP_PAYER_EMAIL: e-mail usado na cobrança PIX (o Mercado Pago exige um e-mail do pagador)
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "")
+MP_ACCESS_TOKEN = os.environ.get("MP_ACCESS_TOKEN", "").strip()
+MP_PAYER_EMAIL = os.environ.get("MP_PAYER_EMAIL", "").strip()
+MP_URL = "https://api.mercadopago.com"
 
 STATUS_VALIDOS = ("Pendente", "Concluído", "Inválido")
-
-# CONFIGURAÇÕES DO PIX
-# A chave PIX NÃO fica no código: defina PIX_CHAVE como variável de ambiente no Render.
-# (opcional: PIX_RECEBEDOR e PIX_CIDADE também podem ser definidas lá)
-PIX_CHAVE = os.environ.get("PIX_CHAVE", "").strip()
-PIX_RECEBEDOR = os.environ.get("PIX_RECEBEDOR", "Igreja Evento")
-PIX_CIDADE = os.environ.get("PIX_CIDADE", "CURITIBA")
-
+FORMA_PIX = "PIX (Mercado Pago)"
+FORMA_ADM = "Cartão ou dinheiro (ADM)"
+LIMITE_COMPROVANTE = 100 * 1024 * 1024  # 100 MB
+INSTAGRAM = "https://www.instagram.com/ieqjardimgraziela/"
 
 # VALORES DAS INSCRIÇÕES
 VALOR_GERAL = 60.00
 VALOR_STAFF = 45.00
 VALOR_KIDS = 15.00
 
-# PAGAMENTO
-# Pagamento agendado pode ser feito até esta data (um dia antes do evento)
-DATA_LIMITE_AGENDAMENTO = date(2027, 2, 5)
 FUSO_LOCAL = ZoneInfo("America/Sao_Paulo")
 
-
-def calcular_crc16(payload: str) -> str:
-    crc = 0xFFFF
-    for char in payload:
-        crc ^= ord(char) << 8
-        for _ in range(8):
-            if crc & 0x8000:
-                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
-            else:
-                crc = ((crc << 1) & 0xFFFF)
-    return f"{crc:04X}"
-
-
-def format_tlv(tag: str, value: str) -> str:
-    length = len(value)
-    return f"{tag}{length:02d}{value}"
-
-
-def gerar_payload_pix(chave: str, nome: str, cidade: str, valor: float, txid: str = "INSCRICAO") -> str:
-    chave = chave.strip()
-    if "@" in chave:
-        # Chave do tipo e-mail: usa exatamente como está (em minúsculas)
-        chave_formatada = chave.lower()
-    else:
-        chave_limpa = "".join(filter(str.isdigit, chave))
-        if len(chave_limpa) in [10, 11]:
-            chave_formatada = f"+55{chave_limpa}"
-        else:
-            chave_formatada = chave
-
-    payload = format_tlv("00", "01")
-    payload += format_tlv("01", "11")
-
-    gui = format_tlv("00", "br.gov.bcb.pix")
-    chave_field = format_tlv("01", chave_formatada)
-    payload += format_tlv("26", gui + chave_field)
-
-    payload += format_tlv("52", "0000")
-    payload += format_tlv("53", "986")
-    payload += format_tlv("54", f"{valor:.2f}")
-    payload += format_tlv("58", "BR")
-    payload += format_tlv("59", nome[:25].upper())
-    payload += format_tlv("60", cidade[:15].upper())
-
-    txid_field = format_tlv("05", txid[:25])
-    payload += format_tlv("62", txid_field)
-
-    payload += "6304"
-    crc = calcular_crc16(payload)
-    return payload + crc
+# Trava para impedir que a mesma cobrança PIX seja salva duas vezes
+_trava = threading.Lock()
 
 
 def coluna_existe(cursor, tabela, coluna):
@@ -142,13 +96,22 @@ def coluna_existe(cursor, tabela, coluna):
 
 
 def migrar_banco():
-    """Adiciona as colunas de pagamento em bancos antigos e preenche a data das inscrições antigas
+    """Adiciona as colunas novas em bancos antigos e preenche a data das inscrições antigas
     com o dia em que foram feitas."""
     conn = conectar()
     cursor = conn.cursor()
-    for coluna in ("modo_pagamento", "data_pagamento"):
+    tipo_blob = "BYTEA" if USA_POSTGRES else "BLOB"
+    novas_colunas = [
+        ("modo_pagamento", "TEXT"),
+        ("data_pagamento", "TEXT"),
+        ("mp_payment_id", "TEXT"),
+        ("comprovante", tipo_blob),
+        ("comprovante_tipo", "TEXT"),
+        ("comprovante_nome", "TEXT"),
+    ]
+    for coluna, tipo in novas_colunas:
         if not coluna_existe(cursor, "inscricoes", coluna):
-            cursor.execute(f"ALTER TABLE inscricoes ADD COLUMN {coluna} TEXT")
+            cursor.execute(f"ALTER TABLE inscricoes ADD COLUMN {coluna} {tipo}")
     cursor.execute("SELECT id, data_registro FROM inscricoes WHERE data_pagamento IS NULL")
     for r_id, data_reg in cursor.fetchall():
         cursor.execute("UPDATE inscricoes SET data_pagamento = ? WHERE id = ?", (str(data_reg)[:10], r_id))
@@ -277,20 +240,6 @@ HTML_FORM = """<!DOCTYPE html>
                     <label for="igreja">Qual Igreja é?</label>
                     <input type="text" id="igreja" name="igreja" placeholder="Nome da sua igreja" required>
                     <div class="error-msg">Informe o nome da sua igreja.</div>
-                </div>
-                <div class="form-group" id="group-pagamento">
-                    <label for="modo_pagamento">Forma de pagamento</label>
-                    <select id="modo_pagamento" name="modo_pagamento" required onchange="document.getElementById('group-data').style.display = this.value === 'Agendado' ? '' : 'none'; document.getElementById('data_pagamento').required = this.value === 'Agendado';">
-                        <option value="" disabled selected>Selecione...</option>
-                        <option value="Na hora">Pagar agora</option>
-                        <option value="Agendado">Agendar pagamento (até 05/02/2027)</option>
-                    </select>
-                    <div class="error-msg">Escolha como deseja pagar.</div>
-                </div>
-                <div class="form-group" id="group-data" style="display: none;">
-                    <label for="data_pagamento">Data do pagamento</label>
-                    <input type="date" id="data_pagamento" name="data_pagamento" max="2027-02-05" onfocus="this.min = new Date().toLocaleDateString('sv-SE')">
-                    <div class="error-msg">Escolha uma data entre hoje e 05/02/2027.</div>
                 </div>
                 <button type="submit" id="btn-pagar">Ir para o Pagamento</button>
             </form>
@@ -426,20 +375,6 @@ HTML_FORM_KIDS = """<!DOCTYPE html>
                     <input type="tel" id="resp_tel" name="resp_tel" placeholder="Somente números com DDD" inputmode="numeric" oninput="this.value = this.value.replace(/\\D/g, '')" required>
                     <div class="error-msg">Insira um telefone válido com DDD.</div>
                 </div>
-                <div class="form-group" id="group-pagamento">
-                    <label for="modo_pagamento">Forma de pagamento</label>
-                    <select id="modo_pagamento" name="modo_pagamento" required onchange="document.getElementById('group-data').style.display = this.value === 'Agendado' ? '' : 'none'; document.getElementById('data_pagamento').required = this.value === 'Agendado';">
-                        <option value="" disabled selected>Selecione...</option>
-                        <option value="Na hora">Pagar agora</option>
-                        <option value="Agendado">Agendar pagamento (até 05/02/2027)</option>
-                    </select>
-                    <div class="error-msg">Escolha como deseja pagar.</div>
-                </div>
-                <div class="form-group" id="group-data" style="display: none;">
-                    <label for="data_pagamento">Data do pagamento</label>
-                    <input type="date" id="data_pagamento" name="data_pagamento" max="2027-02-05" onfocus="this.min = new Date().toLocaleDateString('sv-SE')">
-                    <div class="error-msg">Escolha uma data entre hoje e 05/02/2027.</div>
-                </div>
                 <button type="submit">Ir para o Pagamento (R$ 15,00)</button>
             </form>
             <div class="switch-link">
@@ -481,148 +416,165 @@ HTML_FORM_KIDS = """<!DOCTYPE html>
 </html>
 """
 
-HTML_PAGAMENTO = """<!DOCTYPE html>
+# PÁGINA DE PAGAMENTO (QR code PIX gerado pelo Mercado Pago + verificação automática)
+PAGINA_PAGAMENTO = """<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
     <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700;800&display=swap" rel="stylesheet">
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⛪</text></svg>">
-    <title>Pagamento PIX - R$ {{VALOR_STR}}</title>
+    <title>Pagamento PIX - R$ __VALOR__</title>
     <style>
         :root { --primary: #ff7926; --success: #00d315; --bg-color: #6500a4; --card-bg: #ffffff; --text-main: #3e005b; --text-muted: #3e005b; --border: #110064; }
-        * { text-align: center;box-sizing: border-box; margin: 0; padding: 0; font-family: 'Montserrat', sans-serif; }
+        * { text-align: center; box-sizing: border-box; margin: 0; padding: 0; font-family: 'Montserrat', sans-serif; }
         body {background-color: var(--bg-color);background: linear-gradient(-135deg, #00d5ff 0%, #ff3700 30%, #4f0099 100%); background-size: 100% 100%;background-repeat: no-repeat;color: var(--text-main);padding: 16px;display: flex;justify-content: center;align-items: center;min-height: 100vh;margin: 0;overflow-y: auto;}
         .container {width: 100%; max-width: 600px; background: var(--card-bg); padding: 14px; border-radius: 10px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05); display: flex;flex-direction: column;justify-content: space-between;gap: 14px}
-        h2 { margin-bottom: 4px; font-size: 1.5rem;font-family: 'Montserrat', sans-serif; font-weight: 800;}
+        h2 { margin-bottom: 4px; font-size: 1.5rem; font-weight: 800;}
         .valor-destaque { font-size: 1.2rem; color: var(--primary); font-weight: bold; margin-bottom: 14px; }
-        .pix-box { background: #f1f5f9; padding: 14px; border-radius: 10px; margin-bottom: 12px; word-break: break-all; font-family: monospace; font-size: 0.85rem; border: 1px dashed var(--border); text-align: left; max-height: 90px; overflow-y: auto; }
+        .qr-box { display: flex; justify-content: center; margin-bottom: 12px; }
+        .qr-box img { width: 100%; max-width: 260px; height: auto; border-radius: 8px; border: 1px solid var(--border); cursor: pointer; }
         .instruction { font-size: 0.88rem; color: var(--text-main); margin-bottom: 16px; line-height: 1.4; text-align: left; background: #fffbeb; border: 1px solid #fef3c7; padding: 12px; border-radius: 8px; }
-        button { width: 100%; padding: 14px; background-color: var(--success); color: #3e005b; border: none; border-radius: 8px; font-size: 1.05rem; font-weight: 800; cursor: pointer; transition: background 0.2s; }
-        button:active { background-color: #06f25c; }
-        .btn-voltar { background-color: var(--text-muted); color: #ffffff; margin-top: 10px; }
-        @media (max-width: 768px) {
-            .container {
-                flex-direction: column;
-                max-width: 350px;
-            }
-
-            .Logo{
-                width: 100%;
-                display: flex;
-                justify-content: center;
-            }
-
-            img {
-                width: 100%;
-                max-width: 80%;
-                height: 100%;
-                object-fit: cover;
-            }
-        }
+        .status { font-size: 0.9rem; font-weight: 600; }
+        button { width: 100%; padding: 14px; border: none; border-radius: 8px; font-size: 1rem; font-weight: 800; cursor: pointer; color: #3e005b; }
+        .btn-adm { background: #e5e7eb; margin-top: 10px; }
+        .btn-voltar { background: var(--text-muted); color: #ffffff; margin-top: 10px; }
+        .adm-box { display: none; margin-top: 10px; }
+        .adm-box input { width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 1rem; margin-bottom: 8px; }
+        textarea#pixCode { display: none; }
     </style>
 </head>
 <body>
     <div class="container">
-        <h2>Quase lá, {{NOME}}!</h2>
-        <div class="valor-destaque">Valor: R$ {{VALOR_STR}}</div>
+        <h2>Quase lá, __NOME__!</h2>
+        <div class="valor-destaque">Valor: R$ __VALOR__</div>
 
         <div class="instruction">
-            <strong>Instruções de Pagamento:</strong><br>
-            {{INSTRUCOES}}
+            <strong>Como pagar:</strong><br>
+            1. Abra o app do seu banco e escaneie o QR code abaixo (ou clique nele para copiar o código PIX).<br>
+            2. Pague o valor exato de <b>R$ __VALOR__</b>.<br>
+            3. Esta tela confirma o pagamento automaticamente.
         </div>
 
-        <p style="font-size: 0.85rem; font-weight: 600; margin-bottom: 4px; text-align: left;">PIX Copia e Cola:</p>
-        <div class="pix-box" id="pixKey">{{PIX_PAYLOAD}}</div>
+        <div class="qr-box">
+            <img id="qrPix" src="data:image/png;base64,__QR__" alt="QR Code PIX" title="Clique para copiar o código PIX" onclick="copiarPix()">
+        </div>
+        <textarea id="pixCode" readonly>__PIX__</textarea>
 
-        <button onclick="copiarChave()" style="background-color: var(--primary); margin-bottom: 16px;">Copiar Código PIX</button>
+        <p class="status" id="status">Aguardando pagamento...</p>
 
-        <form action="/finalizar" method="POST">
-            <input type="hidden" name="categoria" value="{{CATEGORIA}}">
-            <input type="hidden" name="tipo" value="{{TIPO}}">
-            <input type="hidden" name="nome" value="{{NOME}}">
-            <input type="hidden" name="idade" value="{{IDADE}}">
-            <input type="hidden" name="telefone" value="{{TELEFONE}}">
-            <input type="hidden" name="igreja" value="{{IGREJA}}">
-            <input type="hidden" name="resp_nome" value="{{RESP_NOME}}">
-            <input type="hidden" name="resp_tel" value="{{RESP_TEL}}">
-            <input type="hidden" name="modo_pagamento" value="{{MODO}}">
-            <input type="hidden" name="data_pagamento" value="{{DATA_PAG}}">
+        <form id="dados">__OCULTOS__</form>
 
-            <button type="submit">{{BOTAO}}</button>
-        </form>
+        <button type="button" class="btn-adm" onclick="document.getElementById('adm').style.display = 'block'">Pagamento por cartão ou dinheiro (Apenas ADM)</button>
+        <div class="adm-box" id="adm">
+            <form action="/adm-pagamento" method="POST">
+                __OCULTOS__
+                <input type="password" name="senha" placeholder="Senha de ADM" required>
+                <button type="submit" style="background: var(--success);">Confirmar pagamento (ADM)</button>
+            </form>
+        </div>
 
-        <form action="{{VOLTAR_URL}}" method="GET">
-            <button type="submit" class="btn-voltar">Voltar / Corrigir Dados</button>
-        </form>
+        <button type="button" class="btn-voltar" onclick="cancelar()">Cancelar e voltar ao início</button>
     </div>
 
     <script>
-        function copiarChave() {
-            let chave = document.getElementById('pixKey').innerText;
-            navigator.clipboard.writeText(chave).then(() => {
-                alert('Código PIX copiado!');
-            });
+        const dados = document.getElementById('dados');
+        let ativo = true;
+
+        function copiarPix() {
+            const area = document.getElementById('pixCode');
+            const copiadoOk = () => alert('Código PIX copiado!');
+            const fallback = () => {
+                area.style.display = 'block';
+                area.select();
+                document.execCommand('copy');
+                area.style.display = 'none';
+                copiadoOk();
+            };
+            if (navigator.clipboard && window.isSecureContext) {
+                navigator.clipboard.writeText(area.value).then(copiadoOk).catch(fallback);
+            } else {
+                fallback();
+            }
+        }
+
+        function mostrarConfirmado() {
+            document.querySelector('.container').innerHTML = '<h2>Pagamento confirmado!</h2><p>Sua inscrição foi concluída. Deus te abençoe!</p>';
+        }
+
+        async function verificar() {
+            if (!ativo) return;
+            try {
+                const resp = await fetch('/verificar', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: new URLSearchParams(new FormData(dados)).toString()
+                });
+                const j = await resp.json();
+                if (j.status === 'aprovado') {
+                    ativo = false;
+                    mostrarConfirmado();
+                } else if (j.status === 'erro') {
+                    ativo = false;
+                    document.getElementById('status').textContent = j.message;
+                }
+            } catch (e) {
+                // Falha de rede: tenta de novo no próximo ciclo
+            }
+        }
+        setInterval(verificar, 5000);
+
+        function cancelar() {
+            ativo = false;
+            fetch('/cancelar', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams(new FormData(dados)).toString()
+            })
+            .then(r => r.json())
+            .then(j => { if (j.status === 'aprovado') { mostrarConfirmado(); } else { window.location.href = '/'; } })
+            .catch(() => { window.location.href = '/'; });
         }
     </script>
 </body>
 </html>
 """
 
-HTML_SUCESSO = """<!DOCTYPE html>
+# PÁGINA DE MENSAGEM (erros e confirmação da opção ADM)
+PAGINA_MENSAGEM = """<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
     <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700;800&display=swap" rel="stylesheet">
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⛪</text></svg>">
-    <title>Inscrição Registrada</title>
+    <title>__TITULO__</title>
     <style>
-        :root { --success: #ffae00; --bg-color: #6500a4; --card-bg: #ffffff; --text-main: #3e005b; --text-muted: #3e005b; }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Montserrat', sans-serif; }
-        body { background-color: var(--bg-color);background: linear-gradient(-135deg, #00d5ff 0%, #ff3700 30%, #4f0099 100%); background-size: 100% 100%;background-repeat: no-repeat;color: var(--text-main);padding: 16px;display: flex;justify-content: center;align-items: center;min-height: 100vh;margin: 0;overflow-y: auto;}
-        .container { width: 100%; max-width: 480px; background: var(--card-bg); padding: 32px 24px; border-radius: 16px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05); text-align: center; }
-        h2 { color: var(--success); margin-bottom: 12px; font-size: 1.6rem; }
-        p { color: var(--text-muted); font-size: 1rem; line-height: 1.5; margin-bottom: 24px; }
-        button { width: 100%; padding: 14px; background-color: var(--success); color: #3e005b; border: none; border-radius: 8px; font-size: 1.05rem; font-weight: 800; cursor: pointer; }
+        body { background: linear-gradient(-135deg, #00d5ff 0%, #ff3700 30%, #4f0099 100%); color: #3e005b; padding: 16px; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+        .container { width: 100%; max-width: 480px; background: #fff; padding: 32px 24px; border-radius: 16px; text-align: center; }
+        h2 { font-weight: 800; margin-bottom: 12px; font-size: 1.4rem; }
+        p { font-size: 1rem; line-height: 1.5; margin-bottom: 20px; }
+        a { color: #ff7926; font-weight: 600; word-break: break-all; }
     </style>
 </head>
 <body>
     <div class="container">
-        <h2>Inscrição Registrada!</h2>
-        <p>Sua inscrição foi salva com sucesso. Crie expectativa! Deus te abençoe!</p>
-        <form action="/" method="GET">
-            <button type="submit">Fazer Outra Inscrição</button>
-        </form>
+        <h2>__TITULO__</h2>
+        <p>__TEXTO__</p>
+        <a href="/">Voltar ao início</a>
     </div>
 </body>
 </html>
 """
 
 
-def resolver_pagamento(modo: str, data_str: str):
-    """Valida a forma de pagamento escolhida. Retorna (data_final, erro)."""
-    hoje = datetime.now(FUSO_LOCAL).date()
-    if modo == "Na hora":
-        return hoje.isoformat(), None
-    if modo == "Agendado":
-        try:
-            data = date.fromisoformat(data_str)
-        except ValueError:
-            return None, "Escolha uma data válida para o pagamento."
-        if data < hoje:
-            return None, "A data do pagamento não pode estar no passado."
-        if data > DATA_LIMITE_AGENDAMENTO:
-            return None, "O pagamento pode ser agendado até 05/02/2027."
-        return data.isoformat(), None
-    return None, "Escolha como deseja pagar: pagar agora ou agendar o pagamento."
+def esc(valor) -> str:
+    """Escapa texto digitado pelo usuário antes de colocar em HTML."""
+    return html.escape(str(valor if valor is not None else ""), quote=True)
 
 
-def formatar_data_br(iso: str) -> str:
-    try:
-        return date.fromisoformat(iso).strftime("%d/%m/%Y")
-    except (ValueError, TypeError):
-        return iso
+def hoje_iso() -> str:
+    return datetime.now(FUSO_LOCAL).date().isoformat()
 
 
 def calcular_valor(categoria: str, tipo: str) -> float:
@@ -633,34 +585,160 @@ def calcular_valor(categoria: str, tipo: str) -> float:
     return VALOR_GERAL
 
 
-def link_lembrete_wa(categoria: str, tipo: str, nome: str, resp_nome: str, telefone: str) -> str:
-    """Monta o link wa.me com o lembrete de pagamento já escrito, incluindo o código PIX."""
-    valor = calcular_valor(categoria, tipo)
-    valor_str = f"{valor:.2f}".replace('.', ',')
-    if categoria == 'Kids':
-        destinatario = resp_nome or nome
-        texto = f"Olá, {destinatario}! Hoje é o dia combinado para o pagamento da inscrição de {nome} na CONF56. Valor: R$ {valor_str}."
+def ler_dados(params) -> dict:
+    """Lê os campos da inscrição a partir dos dados enviados pelo formulário."""
+    def g(chave):
+        return params.get(chave, [""])[0].strip()
+
+    categoria = g("categoria") or "Geral"
+    if categoria == "Kids":
+        tipo = "Participante Kids"
+        resp_nome = g("resp_nome")
+        resp_tel = g("resp_tel")
+        telefone = resp_tel
     else:
-        texto = f"Olá, {nome}! Hoje é o dia combinado para o pagamento da sua inscrição na CONF56. Valor: R$ {valor_str}."
-    if PIX_CHAVE:
-        pix = gerar_payload_pix(
-            chave=PIX_CHAVE,
-            nome=PIX_RECEBEDOR,
-            cidade=PIX_CIDADE,
-            valor=valor,
-            txid=f"EVT{telefone[-4:] if len(telefone) >= 4 else '0000'}",
-        )
-        texto += f"\n\nPara pagar, copie o código PIX abaixo e cole no app do seu banco:\n{pix}"
-    texto += "\n\nSe já pagou, desconsidere esta mensagem."
-    digitos = "".join(filter(str.isdigit, telefone or ""))
-    if len(digitos) in (10, 11):
-        digitos = "55" + digitos
-    return f"https://wa.me/{digitos}?text={urllib.parse.quote(texto)}"
+        tipo = g("tipo") or "Participante"
+        resp_nome = ""
+        resp_tel = ""
+        telefone = g("telefone")
+    return {
+        "categoria": categoria,
+        "tipo": tipo,
+        "nome": g("nome"),
+        "idade": g("idade"),
+        "telefone": telefone,
+        "igreja": g("igreja"),
+        "resp_nome": resp_nome,
+        "resp_tel": resp_tel,
+    }
 
 
-def esc(valor) -> str:
-    """Escapa texto digitado pelo usuário antes de colocar em HTML."""
-    return html.escape(str(valor if valor is not None else ""), quote=True)
+def erro_validacao(d: dict):
+    if not (d["nome"] and d["igreja"] and d["idade"].isdigit() and d["telefone"]):
+        return "Preencha todos os campos corretamente."
+    return None
+
+
+def campos_ocultos(d: dict, payment_id: str = "") -> str:
+    itens = [
+        ("categoria", d["categoria"]),
+        ("tipo", d["tipo"]),
+        ("nome", d["nome"]),
+        ("idade", d["idade"]),
+        ("telefone", d["telefone"]),
+        ("igreja", d["igreja"]),
+        ("resp_nome", d["resp_nome"]),
+        ("resp_tel", d["resp_tel"]),
+        ("payment_id", payment_id),
+    ]
+    return "".join(f'<input type="hidden" name="{k}" value="{esc(v)}">' for k, v in itens)
+
+
+def salvar_inscricao(d: dict, status: str, modo: str, data_pag: str, mp_id=None):
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO inscricoes (categoria, tipo, nome, idade, telefone, igreja, responsavel_nome, responsavel_tel, status, modo_pagamento, data_pagamento, mp_payment_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (d["categoria"], d["tipo"], d["nome"], int(d["idade"]), d["telefone"], d["igreja"],
+         d["resp_nome"], d["resp_tel"], status, modo, data_pag, mp_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+# ---------- MERCADO PAGO ----------
+def mp_chamar(metodo: str, caminho: str, corpo=None, idem: bool = False):
+    if not MP_ACCESS_TOKEN:
+        raise RuntimeError("MP_ACCESS_TOKEN não definido")
+    headers = {
+        "Authorization": f"Bearer {MP_ACCESS_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    if idem:
+        headers["X-Idempotency-Key"] = str(uuid.uuid4())
+    dados = json.dumps(corpo).encode("utf-8") if corpo is not None else None
+    req = urllib.request.Request(MP_URL + caminho, data=dados, headers=headers, method=metodo)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def criar_pix(d: dict, valor: float):
+    corpo = {
+        "transaction_amount": round(valor, 2),
+        "description": f"CONF56 - {d['nome']}"[:150],
+        "payment_method_id": "pix",
+        "payer": {"email": MP_PAYER_EMAIL, "first_name": d["nome"][:50]},
+    }
+    return mp_chamar("POST", "/v1/payments", corpo, idem=True)
+
+
+def verificar_pagamento(d: dict, payment_id: str):
+    """Consulta o Mercado Pago. Se aprovado, salva a inscrição (uma única vez).
+    Retorna (status, mensagem): status é 'aprovado', 'pendente' ou 'erro'."""
+    valor = calcular_valor(d["categoria"], d["tipo"])
+    with _trava:
+        conn = conectar()
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM inscricoes WHERE mp_payment_id = ?", (payment_id,))
+        ja_salvo = cursor.fetchone()
+        conn.close()
+        if ja_salvo:
+            return "aprovado", None
+
+        try:
+            pag = mp_chamar("GET", f"/v1/payments/{payment_id}")
+        except Exception as e:
+            print("Erro ao consultar Mercado Pago:", e)
+            return "pendente", None
+
+        situacao = pag.get("status")
+        if situacao == "approved":
+            valor_pago = float(pag.get("transaction_amount") or 0)
+            if abs(valor_pago - valor) > 0.01:
+                return "erro", "O valor do pagamento não confere com a inscrição. Avise a liderança do evento."
+            try:
+                salvar_inscricao(d, "Pendente", FORMA_PIX, hoje_iso(), mp_id=payment_id)
+            except Exception as e:
+                print("Erro ao salvar inscrição paga:", e)
+                return "erro", f"Pagamento confirmado, mas não foi possível salvar. Avise a liderança com o código {payment_id}."
+            return "aprovado", None
+
+        if situacao in ("pending", "in_process", "authorized"):
+            return "pendente", None
+        return "erro", "Pagamento não aprovado. Cancele e tente novamente."
+
+
+def cancelar_pagamento(payment_id: str):
+    if not payment_id.isdigit():
+        return
+    try:
+        mp_chamar("PUT", f"/v1/payments/{payment_id}", {"status": "cancelled"})
+    except Exception as e:
+        print("Erro ao cancelar PIX:", e)
+
+
+def pagina_pagamento(d: dict, payment_id: str, qr_b64: str, qr_code: str, valor: float) -> str:
+    return (
+        PAGINA_PAGAMENTO
+        .replace("__NOME__", esc(d["nome"]))
+        .replace("__VALOR__", f"{valor:.2f}".replace(".", ","))
+        .replace("__QR__", esc(qr_b64))
+        .replace("__PIX__", esc(qr_code))
+        .replace("__OCULTOS__", campos_ocultos(d, payment_id))
+    )
+
+
+def pagina_mensagem(titulo: str, texto_html: str) -> str:
+    return PAGINA_MENSAGEM.replace("__TITULO__", esc(titulo)).replace("__TEXTO__", texto_html)
+
+
+def senha_adm_ok(senha: str) -> bool:
+    if not ADMIN_PASS:
+        return False
+    return hmac.compare_digest(senha.encode("utf-8"), ADMIN_PASS.encode("utf-8"))
 
 
 class SimpleServer(BaseHTTPRequestHandler):
@@ -691,6 +769,26 @@ class SimpleServer(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write("Acesso restrito.".encode("utf-8"))
 
+    def responder_html(self, codigo: int, corpo: str):
+        self.send_response(codigo)
+        self.send_header("Content-type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(corpo.encode("utf-8"))
+
+    def responder_json(self, objeto: dict):
+        self.send_response(200)
+        self.send_header("Content-type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(json.dumps(objeto).encode("utf-8"))
+
+    def responder_texto(self, codigo: int, texto: str):
+        self.send_response(codigo)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(texto.encode("utf-8"))
+
     # ---------- GET ----------
     def do_GET(self):
         parsed_path = urllib.parse.urlparse(self.path)
@@ -701,11 +799,7 @@ class SimpleServer(BaseHTTPRequestHandler):
             return
 
         if path == '/kids':
-            self.send_response(200)
-            self.send_header("Content-type", "text/html; charset=utf-8")
-            self.end_headers()
-            page = HTML_FORM_KIDS.replace("{{ALERT}}", "")
-            self.wfile.write(page.encode("utf-8"))
+            self.responder_html(200, HTML_FORM_KIDS.replace("{{ALERT}}", ""))
             return
 
         elif path == '/Banner.jpeg':
@@ -740,12 +834,12 @@ class SimpleServer(BaseHTTPRequestHandler):
                 conn = conectar()
                 cursor = conn.cursor()
                 cursor.execute("""
-                    SELECT id, categoria, tipo, nome, idade, telefone, igreja, responsavel_nome, responsavel_tel, status, data_registro, modo_pagamento, data_pagamento
+                    SELECT id, categoria, tipo, nome, idade, telefone, igreja, responsavel_nome, responsavel_tel, status, data_registro, modo_pagamento, data_pagamento, comprovante_tipo
                     FROM inscricoes ORDER BY id DESC
                 """)
                 rows = cursor.fetchall()
                 conn.close()
-            except Exception as e:
+            except Exception:
                 rows = []
 
             html_tabela = """<!DOCTYPE html>
@@ -773,11 +867,6 @@ class SimpleServer(BaseHTTPRequestHandler):
                     .tag-kids { background: #fef3c7; color: #b45309; padding: 4px 8px; border-radius: 4px; font-weight: bold; }
                     .btn-excluir { background: #dc2626; color: #fff; border: none; padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 0.85rem; font-weight: bold; }
                     .btn-excluir:hover { background: #b91c1c; }
-                    .lembretes { background: #fff; border-radius: 8px; padding: 16px; margin-bottom: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); border-left: 4px solid #25d366; }
-                    .lembretes h3 { margin-bottom: 6px; font-size: 1.05rem; }
-                    .lembretes .hint { color: #64748b; font-size: 0.85rem; margin-bottom: 10px; }
-                    .lembretes table { box-shadow: none; }
-                    .btn-wa { background: #25d366; color: #fff; }
                 </style>
             </head>
             <body>
@@ -786,7 +875,6 @@ class SimpleServer(BaseHTTPRequestHandler):
                     <a href="/admin/exportar" class="btn btn-success">📥 Exportar para CSV / Excel</a>
                 </div>
 
-                {{LEMBRETES}}
                 <div class="actions-bar">
                     <input type="text" id="searchInput" placeholder="Pesquisar por nome, igreja, responsável..." onkeyup="filtrarTabela()">
                 </div>
@@ -794,55 +882,16 @@ class SimpleServer(BaseHTTPRequestHandler):
                 <table id="tabelaInscricoes">
                     <thead>
                         <tr>
-                            <th>ID</th><th>Categoria</th><th>Tipo</th><th>Nome</th><th>Idade</th><th>Contato / Resp.</th><th>Igreja</th><th>Status</th><th>Data</th><th>Pagamento</th><th>Data do pagamento</th><th>Ações</th>
+                            <th>ID</th><th>Categoria</th><th>Tipo</th><th>Nome</th><th>Idade</th><th>Contato / Resp.</th><th>Igreja</th><th>Status</th><th>Data</th><th>Pagamento</th><th>Data do pagamento</th><th>Comprovante</th><th>Ações</th>
                         </tr>
                     </thead>
                     <tbody>"""
 
-            # Pagamentos agendados para hoje: lista com link de lembrete pelo wa.me
-            hoje_iso = datetime.now(FUSO_LOCAL).date().isoformat()
-            hoje_br = formatar_data_br(hoje_iso)
-            agendados_hoje = [
-                r for r in rows
-                if r[11] == 'Agendado' and r[12] == hoje_iso and r[9] == 'Pendente'
-            ]
-            if agendados_hoje:
-                linhas_lembrete = ""
-                for r in agendados_hoje:
-                    categoria_r, tipo_r, nome_r = r[1], r[2], r[3]
-                    contato_r = r[8] if categoria_r == 'Kids' else r[5]
-                    resp_r = r[7]
-                    valor_str_r = f"{calcular_valor(categoria_r, tipo_r):.2f}".replace('.', ',')
-                    link_r = link_lembrete_wa(categoria_r, tipo_r, nome_r, resp_r, contato_r)
-                    linhas_lembrete += f"""
-                        <tr>
-                            <td><b>{esc(nome_r)}</b></td>
-                            <td>{'Kids' if categoria_r == 'Kids' else 'Geral'}</td>
-                            <td>R$ {esc(valor_str_r)}</td>
-                            <td>{esc(contato_r)}</td>
-                            <td><a class="btn btn-wa" href="{esc(link_r)}" target="_blank" rel="noopener">Enviar lembrete</a></td>
-                        </tr>"""
-                lembretes_html = f"""
-                <section class="lembretes">
-                    <h3>Pagamentos agendados para hoje ({esc(hoje_br)}): {len(agendados_hoje)}</h3>
-                    <p class="hint">Clique em "Enviar lembrete": o WhatsApp abre com a mensagem pronta, incluindo o código PIX. Confira e aperte enviar.</p>
-                    <table>
-                        <thead><tr><th>Nome</th><th>Categoria</th><th>Valor</th><th>Contato</th><th>Ação</th></tr></thead>
-                        <tbody>{linhas_lembrete}</tbody>
-                    </table>
-                </section>"""
-            else:
-                lembretes_html = f"""
-                <section class="lembretes">
-                    <h3>Pagamentos agendados para hoje ({esc(hoje_br)}): nenhum</h3>
-                </section>"""
-            html_tabela = html_tabela.replace("{{LEMBRETES}}", lembretes_html)
-
             if not rows:
-                html_tabela += "<tr id='vazioRow'><td colspan='12' style='text-align: center; color: #64748b;'>Nenhuma inscrição cadastrada ainda.</td></tr>"
+                html_tabela += "<tr id='vazioRow'><td colspan='13' style='text-align: center; color: #64748b;'>Nenhuma inscrição cadastrada ainda.</td></tr>"
             else:
                 for row in rows:
-                    r_id, categoria, tipo, nome, idade, telefone, igreja, resp_nome, resp_tel, status, data_reg, modo, data_pag = row
+                    r_id, categoria, tipo, nome, idade, telefone, igreja, resp_nome, resp_tel, status, data_reg, modo, data_pag, comp_tipo = row
 
                     status_class = "status-pendente"
                     if status == "Concluído": status_class = "status-concluido"
@@ -850,29 +899,26 @@ class SimpleServer(BaseHTTPRequestHandler):
 
                     cat_badge = '<span class="tag-geral">Geral</span>' if categoria == 'Geral' else '<span class="tag-kids">Kids</span>'
 
-                    # Escapa tudo que veio de digitação das pessoas
-                    tipo_h = esc(tipo)
-                    nome_h = esc(nome)
-                    idade_h = esc(idade)
-                    igreja_h = esc(igreja)
-                    data_h = esc(data_reg)
-                    modo_txt = esc(modo or "Registro antigo")
-                    data_pag_val = esc(data_pag or "")
-
                     if categoria == 'Kids':
                         contato_info = f"<b>Resp:</b> {esc(resp_nome)}<br><b>Tel:</b> {esc(resp_tel)}"
                     else:
                         contato_info = f"<b>Tel:</b> {esc(telefone)}"
 
+                    if comp_tipo:
+                        comp_html = f'<a href="/admin/comprovante?id={int(r_id)}" target="_blank" rel="noopener">Ver</a><br>'
+                    else:
+                        comp_html = ""
+                    comp_html += f'<input type="file" accept="image/*,application/pdf" onchange="enviarComprovante({int(r_id)}, this)">'
+
                     html_tabela += f"""
                     <tr>
                         <td>{int(r_id)}</td>
                         <td>{cat_badge}</td>
-                        <td>{tipo_h}</td>
-                        <td><b>{nome_h}</b></td>
-                        <td>{idade_h} anos</td>
+                        <td>{esc(tipo)}</td>
+                        <td><b>{esc(nome)}</b></td>
+                        <td>{esc(idade)} anos</td>
                         <td>{contato_info}</td>
-                        <td>{igreja_h}</td>
+                        <td>{esc(igreja)}</td>
                         <td>
                             <select class="status-select {status_class}" onchange="atualizarStatus({int(r_id)}, this)">
                                 <option value="Pendente" {'selected' if status == 'Pendente' else ''}>Pendente</option>
@@ -880,9 +926,10 @@ class SimpleServer(BaseHTTPRequestHandler):
                                 <option value="Inválido" {'selected' if status == 'Inválido' else ''}>Inválido</option>
                             </select>
                         </td>
-                        <td>{data_h}</td>
-                        <td>{modo_txt}</td>
-                        <td><input type="date" value="{data_pag_val}" onchange="atualizarData({int(r_id)}, this)"></td>
+                        <td>{esc(data_reg)}</td>
+                        <td>{esc(modo or "Registro antigo")}</td>
+                        <td><input type="date" value="{esc(data_pag or '')}" onchange="atualizarData({int(r_id)}, this)"></td>
+                        <td>{comp_html}</td>
                         <td>
                             <button class="btn-excluir" onclick="excluirInscricao({int(r_id)})">Excluir</button>
                         </td>
@@ -902,11 +949,7 @@ class SimpleServer(BaseHTTPRequestHandler):
                             let row = tr[i];
                             if (row.id === "vazioRow") continue;
                             let text = row.innerText.toLowerCase();
-                            if (text.includes(input)) {
-                                row.style.display = "";
-                            } else {
-                                row.style.display = "none";
-                            }
+                            row.style.display = text.includes(input) ? "" : "none";
                         }
                     }
 
@@ -937,6 +980,27 @@ class SimpleServer(BaseHTTPRequestHandler):
                         });
                     }
 
+                    function enviarComprovante(id, input) {
+                        const arquivo = input.files[0];
+                        if (!arquivo) return;
+                        if (arquivo.size > 100 * 1024 * 1024) {
+                            alert('O arquivo passa de 100 MB.');
+                            input.value = '';
+                            return;
+                        }
+                        fetch('/admin/comprovante?id=' + id, {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': arquivo.type || 'application/octet-stream',
+                                'X-Nome-Arquivo': encodeURIComponent(arquivo.name)
+                            },
+                            body: arquivo
+                        }).then(res => {
+                            if (res.ok) location.reload();
+                            else alert('Erro ao enviar comprovante (aceita somente imagem ou PDF).');
+                        });
+                    }
+
                     function excluirInscricao(id) {
                         if (confirm('Tem certeza que deseja excluir esta inscrição?')) {
                             fetch('/admin/excluir', {
@@ -957,6 +1021,32 @@ class SimpleServer(BaseHTTPRequestHandler):
             </html>"""
 
             self.wfile.write(html_tabela.encode("utf-8"))
+            return
+
+        elif path == '/admin/comprovante':
+            rid = urllib.parse.parse_qs(parsed_path.query).get('id', [''])[0]
+            if not rid.isdigit():
+                self.send_response(404)
+                self.end_headers()
+                return
+            conn = conectar()
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT comprovante, comprovante_tipo, comprovante_nome FROM inscricoes WHERE id = ?",
+                (rid,),
+            )
+            row = cursor.fetchone()
+            conn.close()
+            if not row or not row[0]:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-type", row[1] or "application/octet-stream")
+            self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{urllib.parse.quote(row[2] or 'comprovante')}")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(bytes(row[0]))
             return
 
         elif path == '/admin/exportar':
@@ -985,176 +1075,138 @@ class SimpleServer(BaseHTTPRequestHandler):
             return
 
         # Rota padrão '/' (Geral)
-        self.send_response(200)
-        self.send_header("Content-type", "text/html; charset=utf-8")
-        self.end_headers()
-        page = HTML_FORM.replace("{{ALERT}}", "")
-        self.wfile.write(page.encode("utf-8"))
+        self.responder_html(200, HTML_FORM.replace("{{ALERT}}", ""))
 
     # ---------- POST ----------
+    def receber_comprovante(self, query: str):
+        rid = urllib.parse.parse_qs(query).get('id', [''])[0]
+        tamanho = int(self.headers.get('Content-Length', 0) or 0)
+        tipo = self.headers.get('Content-Type', '').split(';')[0].strip().lower()
+
+        if not rid.isdigit():
+            self.responder_texto(400, "Inscrição inválida.")
+            return
+        if tamanho <= 0:
+            self.responder_texto(400, "Arquivo vazio.")
+            return
+        if tamanho > LIMITE_COMPROVANTE:
+            self.responder_texto(413, "O arquivo passa de 100 MB.")
+            return
+        if not (tipo.startswith('image/') or tipo == 'application/pdf'):
+            self.responder_texto(415, "Envie somente imagem ou PDF.")
+            return
+
+        conteudo = self.rfile.read(tamanho)
+        nome = urllib.parse.unquote(self.headers.get('X-Nome-Arquivo', 'comprovante'))[:200]
+
+        conn = conectar()
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE inscricoes SET comprovante = ?, comprovante_tipo = ?, comprovante_nome = ? WHERE id = ?",
+            (conteudo, tipo, nome, rid),
+        )
+        conn.commit()
+        conn.close()
+        self.responder_texto(200, "ok")
+
     def do_POST(self):
         if self.path.startswith('/admin') and not self.autorizado():
             self.pedir_login()
+            return
+
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        # Upload de comprovante: corpo binário, tratado antes de decodificar o texto
+        if path == '/admin/comprovante':
+            self.receber_comprovante(parsed.query)
             return
 
         content_length = int(self.headers.get('Content-Length', 0))
         post_data = self.rfile.read(content_length).decode('utf-8')
         params = urllib.parse.parse_qs(post_data)
 
-        if self.path == '/pagamento':
-            categoria = params.get('categoria', ['Geral'])[0].strip()
-            tipo = params.get('tipo', ['Participante'])[0].strip()
-            nome = params.get('nome', [''])[0].strip()
-            idade = params.get('idade', [''])[0].strip()
-            igreja = params.get('igreja', [''])[0].strip()
-
-            modo_pag = params.get('modo_pagamento', [''])[0].strip()
-            data_pag_in = params.get('data_pagamento', [''])[0].strip()
-            data_final, erro_pag = resolver_pagamento(modo_pag, data_pag_in)
-            if erro_pag:
-                self.send_response(200)
-                self.send_header("Content-type", "text/html; charset=utf-8")
-                self.end_headers()
-                alert = f'<div class="alert alert-error">{esc(erro_pag)}</div>'
-                target_form = HTML_FORM_KIDS if categoria == 'Kids' else HTML_FORM
-                page = target_form.replace("{{ALERT}}", alert)
-                self.wfile.write(page.encode("utf-8"))
+        if path == '/pagamento':
+            d = ler_dados(params)
+            erro = erro_validacao(d)
+            if erro:
+                alerta = f'<div class="alert alert-error">{esc(erro)}</div>'
+                form = HTML_FORM_KIDS if d["categoria"] == 'Kids' else HTML_FORM
+                self.responder_html(200, form.replace("{{ALERT}}", alerta))
                 return
 
-            if categoria == 'Kids':
-                valor = VALOR_KIDS
-                valor_str = f"{VALOR_KIDS:.2f}".replace('.', ',')
-                telefone = params.get('resp_tel', [''])[0].strip()
-                resp_nome = params.get('resp_nome', [''])[0].strip()
-                resp_tel = params.get('resp_tel', [''])[0].strip()
-                voltar_url = "/kids"
-            else:
-                if tipo.lower().startswith("staff"):
-                    valor = VALOR_STAFF
-                else:
-                    valor = VALOR_GERAL
-                valor_str = f"{valor:.2f}".replace('.', ',')
-                telefone = params.get('telefone', [''])[0].strip()
-                resp_nome = ""
-                resp_tel = ""
-                voltar_url = "/"
-
-            if not nome or not idade or not igreja:
-                self.send_response(200)
-                self.send_header("Content-type", "text/html; charset=utf-8")
-                self.end_headers()
-                alert = '<div class="alert alert-error">Preencha todos os campos corretamente.</div>'
-                target_form = HTML_FORM_KIDS if categoria == 'Kids' else HTML_FORM
-                page = target_form.replace("{{ALERT}}", alert)
-                self.wfile.write(page.encode("utf-8"))
+            if not MP_ACCESS_TOKEN or not MP_PAYER_EMAIL:
+                print("ERRO: MP_ACCESS_TOKEN ou MP_PAYER_EMAIL não definido.")
+                alerta = '<div class="alert alert-error">Pagamento temporariamente indisponível. Avise a liderança do evento.</div>'
+                form = HTML_FORM_KIDS if d["categoria"] == 'Kids' else HTML_FORM
+                self.responder_html(503, form.replace("{{ALERT}}", alerta))
                 return
 
-            # Se a chave PIX não foi configurada no servidor, não gera um código inválido
-            if not PIX_CHAVE:
-                print("ERRO: variável de ambiente PIX_CHAVE não definida.")
-                self.send_response(503)
-                self.send_header("Content-type", "text/html; charset=utf-8")
-                self.end_headers()
-                alert = '<div class="alert alert-error">Pagamento temporariamente indisponível. Avise a liderança do evento.</div>'
-                target_form = HTML_FORM_KIDS if categoria == 'Kids' else HTML_FORM
-                page = target_form.replace("{{ALERT}}", alert)
-                self.wfile.write(page.encode("utf-8"))
-                return
-
-            if modo_pag == "Agendado":
-                instrucoes = (
-                    f"1. Sua inscrição ficará registrada, com pagamento agendado para <b>{formatar_data_br(data_final)}</b>.<br>"
-                    f"2. Pague até essa data usando o código abaixo, no valor exato de <b>R$ {valor_str}</b>.<br>"
-                    "3. Clique no botão abaixo para concluir sua inscrição."
-                )
-                botao = "Concluir Inscrição (pagamento agendado)"
-            else:
-                instrucoes = (
-                    "1. Copie o código PIX abaixo.<br>"
-                    f"2. Pague o valor exato de <b>R$ {valor_str}</b> no app do seu banco.<br>"
-                    "3. Após o pagamento, clique no botão abaixo para concluir sua inscrição."
-                )
-                botao = "Já Paguei / Concluir Inscrição"
-
-            pix_payload = gerar_payload_pix(
-                chave=PIX_CHAVE,
-                nome=PIX_RECEBEDOR,
-                cidade=PIX_CIDADE,
-                valor=valor,
-                txid=f"EVT{telefone[-4:] if len(telefone)>=4 else '0000'}"
-            )
-
-            self.send_response(200)
-            self.send_header("Content-type", "text/html; charset=utf-8")
-            self.end_headers()
-
-            page = HTML_PAGAMENTO.replace("{{NOME}}", esc(nome))\
-                                 .replace("{{CATEGORIA}}", esc(categoria))\
-                                 .replace("{{TIPO}}", esc(tipo))\
-                                 .replace("{{IDADE}}", esc(idade))\
-                                 .replace("{{TELEFONE}}", esc(telefone))\
-                                 .replace("{{IGREJA}}", esc(igreja))\
-                                 .replace("{{RESP_NOME}}", esc(resp_nome))\
-                                 .replace("{{RESP_TEL}}", esc(resp_tel))\
-                                 .replace("{{VALOR_STR}}", valor_str)\
-                                 .replace("{{PIX_PAYLOAD}}", pix_payload)\
-                                 .replace("{{VOLTAR_URL}}", voltar_url)\
-                                 .replace("{{INSTRUCOES}}", instrucoes)\
-                                 .replace("{{BOTAO}}", botao)\
-                                 .replace("{{MODO}}", esc(modo_pag))\
-                                 .replace("{{DATA_PAG}}", esc(data_final))
-            self.wfile.write(page.encode("utf-8"))
-
-        elif self.path == '/finalizar':
-            categoria = params.get('categoria', ['Geral'])[0].strip()
-            tipo = params.get('tipo', ['Participante'])[0].strip()
-            nome = params.get('nome', [''])[0].strip()
-            idade_str = params.get('idade', [''])[0].strip()
-            telefone = params.get('telefone', [''])[0].strip()
-            igreja = params.get('igreja', [''])[0].strip()
-            resp_nome = params.get('resp_nome', [''])[0].strip()
-            resp_tel = params.get('resp_tel', [''])[0].strip()
-
-            modo_pag = params.get('modo_pagamento', [''])[0].strip()
-            data_pag_in = params.get('data_pagamento', [''])[0].strip()
-            data_final, erro_pag = resolver_pagamento(modo_pag, data_pag_in)
-            if erro_pag:
-                self.send_response(400)
-                self.send_header("Content-type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(f"<h2 style='font-family:sans-serif;text-align:center;margin-top:40px'>{esc(erro_pag)}</h2>".encode("utf-8"))
-                return
-
-            salvou = False
+            valor = calcular_valor(d["categoria"], d["tipo"])
             try:
-                conn = conectar()
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    INSERT INTO inscricoes (categoria, tipo, nome, idade, telefone, igreja, responsavel_nome, responsavel_tel, status, modo_pagamento, data_pagamento)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (categoria, tipo, nome, int(idade_str), telefone, igreja, resp_nome, resp_tel, 'Pendente', modo_pag, data_final)
-                )
-                conn.commit()
-                conn.close()
-                salvou = True
+                pag = criar_pix(d, valor)
+                transacao = pag["point_of_interaction"]["transaction_data"]
+                payment_id = str(pag["id"])
+                qr_code = transacao["qr_code"]
+                qr_b64 = transacao["qr_code_base64"]
             except Exception as e:
-                print("Erro ao salvar:", e)
-
-            if not salvou:
-                self.send_response(500)
-                self.send_header("Content-type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write("<h2 style='font-family:sans-serif;text-align:center;margin-top:40px'>Não foi possível salvar sua inscrição. Volte e tente novamente em alguns instantes.</h2>".encode("utf-8"))
+                print("Erro ao criar PIX no Mercado Pago:", e)
+                alerta = '<div class="alert alert-error">Não foi possível gerar o PIX agora. Tente novamente em instantes.</div>'
+                form = HTML_FORM_KIDS if d["categoria"] == 'Kids' else HTML_FORM
+                self.responder_html(200, form.replace("{{ALERT}}", alerta))
                 return
 
-            self.send_response(200)
-            self.send_header("Content-type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(HTML_SUCESSO.encode("utf-8"))
+            self.responder_html(200, pagina_pagamento(d, payment_id, qr_b64, qr_code, valor))
 
-        elif self.path == '/admin/status':
+        elif path == '/verificar':
+            d = ler_dados(params)
+            payment_id = params.get('payment_id', [''])[0].strip()
+            if not payment_id.isdigit() or erro_validacao(d):
+                self.responder_json({"status": "erro", "message": "Dados inválidos. Volte ao início e tente novamente."})
+                return
+            status, mensagem = verificar_pagamento(d, payment_id)
+            self.responder_json({"status": status, "message": mensagem or ""})
+
+        elif path == '/cancelar':
+            d = ler_dados(params)
+            payment_id = params.get('payment_id', [''])[0].strip()
+            if payment_id.isdigit() and not erro_validacao(d):
+                # Antes de cancelar, confere se o PIX já foi pago para não perder a inscrição
+                status, _ = verificar_pagamento(d, payment_id)
+                if status == "aprovado":
+                    self.responder_json({"status": "aprovado"})
+                    return
+                cancelar_pagamento(payment_id)
+            self.responder_json({"status": "cancelado"})
+
+        elif path == '/adm-pagamento':
+            d = ler_dados(params)
+            payment_id = params.get('payment_id', [''])[0].strip()
+            senha = params.get('senha', [''])[0]
+
+            if not senha_adm_ok(senha):
+                self.responder_html(200, pagina_mensagem(
+                    "Senha incorreta",
+                    'Senha incorreta. Se você não faz parte da equipe de inscrição, entre em contato conosco. '
+                    f'Acesse o Instagram da nossa igreja: <a href="{INSTAGRAM}" target="_blank" rel="noopener">{INSTAGRAM}</a>',
+                ))
+                return
+
+            if erro_validacao(d):
+                self.responder_html(200, pagina_mensagem("Dados incompletos", "Volte ao início e preencha o formulário novamente."))
+                return
+
+            if payment_id.isdigit():
+                cancelar_pagamento(payment_id)
+            try:
+                salvar_inscricao(d, "Concluído", FORMA_ADM, hoje_iso())
+            except Exception as e:
+                print("Erro ao salvar inscrição ADM:", e)
+                self.responder_html(500, pagina_mensagem("Erro", "Não foi possível salvar a inscrição. Tente novamente em instantes."))
+                return
+            self.responder_html(200, pagina_mensagem("Inscrição confirmada!", "Pagamento confirmado pela equipe. Deus te abençoe!"))
+
+        elif path == '/admin/status':
             r_id = params.get('id', [''])[0].strip()
             novo_status = params.get('status', [''])[0].strip()
 
@@ -1174,7 +1226,7 @@ class SimpleServer(BaseHTTPRequestHandler):
                 self.send_response(500)
             self.end_headers()
 
-        elif self.path == '/admin/excluir':
+        elif path == '/admin/excluir':
             r_id = params.get('id', [''])[0].strip()
 
             try:
@@ -1188,12 +1240,12 @@ class SimpleServer(BaseHTTPRequestHandler):
                 self.send_response(500)
             self.end_headers()
 
-        elif self.path == '/admin/data':
+        elif path == '/admin/data':
             r_id = params.get('id', [''])[0].strip()
             nova_data = params.get('data_pagamento', [''])[0].strip()
 
             try:
-                data_ok = date.fromisoformat(nova_data).isoformat()
+                data_ok = datetime.fromisoformat(nova_data).date().isoformat()
             except ValueError:
                 self.send_response(400)
                 self.end_headers()
@@ -1210,15 +1262,20 @@ class SimpleServer(BaseHTTPRequestHandler):
                 self.send_response(500)
             self.end_headers()
 
+        else:
+            self.send_response(404)
+            self.end_headers()
 
 
 if __name__ == '__main__':
     init_db()
 
     if not ADMIN_PASS:
-        print("AVISO: ADMIN_PASS não definida. O painel /admin ficará bloqueado até você definir essa variável de ambiente.")
-    if not PIX_CHAVE:
-        print("AVISO: PIX_CHAVE não definida. O pagamento não funcionará até você definir essa variável de ambiente.")
+        print("AVISO: ADMIN_PASS não definida. O painel /admin e a opção ADM ficarão bloqueados.")
+    if not MP_ACCESS_TOKEN:
+        print("AVISO: MP_ACCESS_TOKEN não definida. O pagamento PIX não funcionará.")
+    if not MP_PAYER_EMAIL:
+        print("AVISO: MP_PAYER_EMAIL não definida. O pagamento PIX não funcionará.")
 
     port = int(os.environ.get("PORT", 8080))
     server_address = ('', port)
